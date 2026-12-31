@@ -389,35 +389,36 @@ function Set-StartMenuWindows11 {
     }
 }
 
-function Set-TaskbarWindows11 {
-    if ([Environment]::OSVersion.Version.Build -lt 22000) {
-        return
-    }
-
-    Invoke-Safely "Ajustando barra de tarefas do Windows 11" {
+function Set-TaskbarButtons {
+    Invoke-Safely "Ajustando botões da barra de tarefas" {
         $dword = [Microsoft.Win32.RegistryValueKind]::DWord
 
         # Botão 'Visão de tarefas': desativado
         Set-RegistryValueIfNeeded -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' `
             -Name 'ShowTaskViewButton' -Value 0 -Type $dword
-        # Pesquisa: 0=Ocultar, 1=Somente ícone, 2=Caixa de pesquisa, 3=Ícone e rótulo
+        # Pesquisa: 0=Ocultar, 1=Somente ícone, 2=Caixa de pesquisa, 3=Ícone e rótulo (só Windows 11)
         Set-RegistryValueIfNeeded -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' `
-            -Name 'SearchboxTaskbarMode' -Value 3 -Type $dword
+            -Name 'SearchboxTaskbarMode' -Value 1 -Type $dword
 
         Request-ExplorerRestart
     }
 }
 
-function Disable-WidgetsWindows11 {
-    if ([Environment]::OSVersion.Version.Build -lt 22000) {
-        return
-    }
-
-    Invoke-Safely "Desativando Widgets do Windows 11" {
-        # Usa a política da máquina: o valor por usuário (TaskbarDa) é protegido pelo Windows 11 atual
+function Disable-TaskbarWidgets {
+    Invoke-Safely "Desativando Widgets/Notícias e interesses" {
+        # Usa a política da máquina: o valor por usuário é protegido pelo Windows atual
         # e a gravação por script é negada.
-        Set-RegistryValueIfNeeded -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh' `
-            -Name 'AllowNewsAndInterests' -Value 0 -Type ([Microsoft.Win32.RegistryValueKind]::DWord)
+        if ([Environment]::OSVersion.Version.Build -ge 22000) {
+            $path = 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh'
+            $name = 'AllowNewsAndInterests'
+        }
+        else {
+            # No Windows 10 o equivalente aos Widgets é 'Notícias e interesses'
+            $path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds'
+            $name = 'EnableFeeds'
+        }
+
+        Set-RegistryValueIfNeeded -Path $path -Name $name -Value 0 -Type ([Microsoft.Win32.RegistryValueKind]::DWord)
     }
 }
 
@@ -1487,7 +1488,7 @@ function Invoke-MachinePhase {
     New-SystemRestorePoint
 
     New-GestorFolders
-    Disable-WidgetsWindows11
+    Disable-TaskbarWidgets
     Set-UserAccountPicture -ImagePath (Join-Path $scriptDir 'foto_perfil.jpg')
 
     Remove-AppxPackagesSafe -PackageNames $appxApps
@@ -1530,7 +1531,7 @@ function Invoke-UserPhase {
     # Ajusta personalização do Menu Iniciar
     Set-StartMenuPersonalization
     Set-StartMenuWindows11
-    Set-TaskbarWindows11
+    Set-TaskbarButtons
     # Desativa "Sugerir maneiras de terminar a configuração do computador"
     Disable-SetupSuggestions
     # Ajusta ícones da área de trabalho (apenas Lixeira visível)
