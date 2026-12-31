@@ -18,7 +18,10 @@
     "Microsoft.Office.Publisher",
     "Microsoft.365Copilot",
     "Microsoft.OneDrive",
-    "Microsoft.LinkedIn",
+    "7EE7776C.LinkedInforWindows",
+    "AdobeSystemsIncorporated.AdobeCreativeCloudExpress",
+    "5A894077.McAfeeSecurity",
+    "McAfeeWPSSparsePackage",
     "Microsoft.Clipchamp",
     "Microsoft.Todos",
     "Microsoft.GamingApp",
@@ -27,6 +30,9 @@
     "Microsoft.XboxSpeechToTextOverlay",
     "Microsoft.XboxIdentityProvider",
     "Microsoft.XboxLive"
+  ],
+  "removePrograms": [
+    "*McAfee*"
   ],
   "install": [
     "Google.Chrome",

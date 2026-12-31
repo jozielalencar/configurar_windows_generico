@@ -39,6 +39,8 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 $script:StepResults = [ordered]@{ OK = 0; Falhas = 0 }
 $script:FailedSteps = New-Object System.Collections.Generic.List[string]
 $script:ExplorerRestartRequested = $false
+# Ações que dependem de alguém na frente do computador; listadas no resumo final
+$script:PendingActions = New-Object System.Collections.Generic.List[string]
 
 function Write-Log {
     param(
@@ -94,6 +96,9 @@ function Write-StepSummary {
     Write-Log "$Title - etapas OK: $($script:StepResults.OK); falhas: $($script:StepResults.Falhas)" $level
     foreach ($step in $script:FailedSteps) {
         Write-Log "  Falhou: $step" 'WARN'
+    }
+    foreach ($action in $script:PendingActions) {
+        Write-Log "  Pendente: $action" 'WARN'
     }
 }
 
@@ -358,6 +363,29 @@ function Set-StartMenuPersonalization {
 
         # Reinício do Explorer é feito uma única vez ao final da fase de usuário
         Request-ExplorerRestart
+    }
+}
+
+function Set-StartMenuWindows11 {
+    if ([Environment]::OSVersion.Version.Build -lt 22000) {
+        return
+    }
+
+    Invoke-Safely "Ajustando Menu Iniciar do Windows 11" {
+        $dword = [Microsoft.Win32.RegistryValueKind]::DWord
+        $startKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Start'
+        $advancedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+
+        # Mostrar aplicativos adicionados recentemente: desativado
+        Set-RegistryValueIfNeeded -Path $startKey -Name 'ShowRecentList' -Value 0 -Type $dword
+        # Mostrar recomendações de dicas, atalhos, novos aplicativos e mais: desativado
+        Set-RegistryValueIfNeeded -Path $advancedKey -Name 'Start_IrisRecommendations' -Value 0 -Type $dword
+        # Exibição de 'Todos os aplicativos': 0=Categoria, 1=Grade, 2=Lista.
+        # Versões sem essa opção ignoram o valor (nelas a exibição já é em lista).
+        Set-RegistryValueIfNeeded -Path $startKey -Name 'AllAppsViewMode' -Value 2 -Type $dword
+
+        # O Menu Iniciar é um processo separado do Explorer e só relê os valores ao reiniciar (o Windows o relança)
+        Get-CurrentSessionProcess -Name StartMenuExperienceHost | Stop-Process -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -982,6 +1010,256 @@ function Remove-AppxPackagesSafe {
     }
 }
 
+function Split-UninstallCommand {
+    param([Parameter(Mandatory = $true)][string]$Command)
+
+    # Separa executável e argumentos: "C:\x y\a.exe" /arg  |  C:\x y\a.exe /arg  |  MsiExec.exe /X{GUID}
+    if ($Command -match '^\s*"([^"]+)"\s*(.*)$' -or $Command -match '(?i)^\s*(.+?\.exe)(?:\s+(.*))?$') {
+        $arguments = if ($Matches.ContainsKey(2)) { $Matches[2].Trim() } else { '' }
+        return [PSCustomObject]@{ FilePath = $Matches[1]; Arguments = $arguments }
+    }
+
+    throw "Comando de desinstalação não reconhecido: $Command"
+}
+
+function Get-InstalledDesktopProgram {
+    param([Parameter(Mandatory = $true)][string]$NamePattern)
+
+    $roots = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+    )
+
+    foreach ($root in $roots) {
+        foreach ($key in @(Get-ChildItem -Path $root -ErrorAction SilentlyContinue)) {
+            $displayName = [string]$key.GetValue('DisplayName')
+            if ($displayName -like $NamePattern) {
+                [PSCustomObject]@{
+                    Name            = $displayName
+                    KeyName         = $key.PSChildName
+                    UninstallString = [string]$key.GetValue('UninstallString')
+                    QuietString     = [string]$key.GetValue('QuietUninstallString')
+                }
+            }
+        }
+    }
+}
+
+function Uninstall-DesktopPrograms {
+    param([Parameter(Mandatory = $true)][string[]]$NamePatterns)
+
+    # Programas tradicionais (não Appx), localizados pelo nome exibido em 'Programas e Recursos'
+    foreach ($pattern in $NamePatterns) {
+        $programs = @(Get-InstalledDesktopProgram -NamePattern $pattern)
+        if ($programs.Count -eq 0) {
+            Write-Log "Nenhum programa instalado corresponde a '$pattern'. Nada a remover." 'INFO'
+            continue
+        }
+
+        foreach ($program in $programs) {
+            Invoke-Safely "Desinstalando programa: $($program.Name)" {
+                $silent = $true
+
+                if ($program.KeyName -match '^\{[0-9A-Fa-f-]{36}\}$' -and $program.UninstallString -match '(?i)msiexec') {
+                    $command = [PSCustomObject]@{ FilePath = 'msiexec.exe'; Arguments = "/X$($program.KeyName) /qn /norestart" }
+                }
+                elseif ($program.QuietString) {
+                    $command = Split-UninstallCommand -Command $program.QuietString
+                }
+                elseif ($program.UninstallString) {
+                    $command = Split-UninstallCommand -Command $program.UninstallString
+                    if ($program.Name -match 'McAfee.*WebAdvisor') {
+                        $command.Arguments = "$($command.Arguments) /s".Trim()
+                    }
+                    else {
+                        $silent = $false
+                    }
+                }
+                else {
+                    throw "O programa não informa um comando de desinstalação."
+                }
+
+                $startArgs = @{ FilePath = $command.FilePath; PassThru = $true }
+                if ($command.Arguments) { $startArgs.ArgumentList = $command.Arguments }
+                $process = Start-Process @startArgs
+
+                if (-not $silent) {
+                    # Ex.: McAfee LiveSafe/Total Protection não oferece desinstalação silenciosa
+                    Write-Log "$($program.Name) não oferece remoção silenciosa. Confirme na janela do desinstalador que foi aberta." 'WARN'
+                    $script:PendingActions.Add("confirmar a remoção de '$($program.Name)' na janela do desinstalador e reiniciar o computador")
+                    return
+                }
+
+                if (-not $process.WaitForExit(10 * 60 * 1000)) {
+                    throw "O desinstalador não terminou em 10 minutos."
+                }
+                # 1605 = já não estava instalado; 1641/3010 = sucesso, requer reinicialização
+                if ($process.ExitCode -notin @(0, 1605, 1641, 3010)) {
+                    throw "O desinstalador retornou o código $($process.ExitCode)."
+                }
+            }
+        }
+    }
+}
+
+function Get-AnyDeskDesktopShortcut {
+    foreach ($folder in @('CommonDesktopDirectory', 'DesktopDirectory')) {
+        $desktop = [Environment]::GetFolderPath($folder)
+        if ($desktop) {
+            Get-ChildItem -Path $desktop -Filter 'AnyDesk*.lnk' -File -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty FullName
+        }
+    }
+}
+
+function Remove-NewAnyDeskDesktopShortcut {
+    param([string[]]$Existing = @())
+
+    # O manifesto do AnyDesk no winget traz '--create-desktop-icon' embutido, tanto na instalação quanto no
+    # 'upgrade --all', e o winget não permite retirar só esse argumento. Remove o ícone criado nesta execução.
+    $new = @(Get-AnyDeskDesktopShortcut | Where-Object { $_ -notin $Existing } | Select-Object -Unique)
+    if ($new.Count -eq 0) {
+        return
+    }
+
+    Invoke-Safely "Removendo ícone do AnyDesk da área de trabalho" {
+        $new | Remove-Item -Force
+    }
+}
+
+function New-GestorFolders {
+    Invoke-Safely "Verificando pastas do GESTOR" {
+        foreach ($folder in @('C:\GESTOR', 'C:\GESTOR\ATUALIZAÇÃO')) {
+            if (Test-Path -LiteralPath $folder -PathType Container) {
+                Write-Log "Pasta já existe: $folder" 'INFO'
+            }
+            else {
+                New-Item -ItemType Directory -Path $folder | Out-Null
+                Write-Log "Pasta criada: $folder" 'INFO'
+            }
+        }
+    }
+}
+
+function New-SquareJpeg {
+    param(
+        [Parameter(Mandatory = $true)][System.Drawing.Image]$Source,
+        [Parameter(Mandatory = $true)][int]$Size,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    # Recorta o quadrado central (o Windows exibe a foto em círculo) e redimensiona
+    $side = [Math]::Min($Source.Width, $Source.Height)
+    $x = [int](($Source.Width - $side) / 2)
+    $y = [int](($Source.Height - $side) / 2)
+
+    $bitmap = New-Object System.Drawing.Bitmap($Size, $Size)
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.Clear([System.Drawing.Color]::White)
+        $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $target = New-Object System.Drawing.Rectangle(0, 0, $Size, $Size)
+        $graphics.DrawImage($Source, $target, $x, $y, $side, $side, [System.Drawing.GraphicsUnit]::Pixel)
+        $bitmap.Save($Destination, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+    }
+    finally {
+        $graphics.Dispose()
+        $bitmap.Dispose()
+    }
+}
+
+function Set-UserAccountPicture {
+    param([Parameter(Mandatory = $true)][string]$ImagePath)
+
+    Invoke-Safely "Definindo foto de perfil do usuário" {
+        if (-not (Test-Path -LiteralPath $ImagePath)) {
+            throw "Imagem não encontrada: $ImagePath"
+        }
+
+        $user = Get-InteractiveUser
+        if (-not $user) {
+            throw "Nenhum usuário com área de trabalho ativa foi encontrado."
+        }
+
+        Add-Type -AssemblyName System.Drawing
+        $sizes = @(32, 40, 48, 64, 96, 192, 208, 240, 424, 448, 1080)
+        $taskName = 'configurar_windows_generico_foto_perfil'
+        $destination = Join-Path $env:PUBLIC "AccountPictures\$($user.Sid)"
+        $registryPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\$($user.Sid)"
+
+        # Pasta temporária restrita a SYSTEM e Administradores, pois um script dela será executado como SYSTEM
+        $workDir = Join-Path $env:WINDIR ("Temp\foto_perfil_{0}" -f [guid]::NewGuid())
+        New-Item -ItemType Directory -Path $workDir | Out-Null
+
+        try {
+            & (Join-Path $env:WINDIR 'System32\icacls.exe') $workDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Não foi possível restringir a pasta temporária (icacls: $LASTEXITCODE)."
+            }
+
+            $source = [System.Drawing.Image]::FromFile($ImagePath)
+            try {
+                foreach ($size in $sizes) {
+                    New-SquareJpeg -Source $source -Size $size -Destination (Join-Path $workDir "Image$size.jpg")
+                }
+            }
+            finally {
+                $source.Dispose()
+            }
+
+            # A chave AccountPicture só aceita gravação do SYSTEM (nem administradores conseguem)
+            $systemScript = @'
+param([string]$Source, [string]$Destination, [string]$RegistryPath)
+$ErrorActionPreference = 'Stop'
+try {
+    if (-not (Test-Path -LiteralPath $Destination)) { New-Item -ItemType Directory -Path $Destination -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $RegistryPath)) { New-Item -Path $RegistryPath -Force | Out-Null }
+    foreach ($file in Get-ChildItem -LiteralPath $Source -Filter 'Image*.jpg') {
+        $target = Join-Path $Destination $file.Name
+        Copy-Item -LiteralPath $file.FullName -Destination $target -Force
+        New-ItemProperty -LiteralPath $RegistryPath -Name $file.BaseName -Value $target -PropertyType String -Force | Out-Null
+    }
+    exit 0
+}
+catch {
+    $_ | Out-String | Set-Content -LiteralPath (Join-Path $Source 'erro.txt') -Encoding UTF8
+    exit 1
+}
+'@
+            $scriptFile = Join-Path $workDir 'aplicar.ps1'
+            Set-Content -LiteralPath $scriptFile -Value $systemScript -Encoding UTF8
+
+            $powerShellExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptFile`" -Source `"$workDir`" -Destination `"$destination`" -RegistryPath `"$registryPath`""
+            $action = New-ScheduledTaskAction -Execute $powerShellExe -Argument $arguments
+            $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+            Start-ScheduledTask -TaskName $taskName
+
+            # 267009 = em execução; 267011 = ainda não executada
+            $deadline = (Get-Date).AddMinutes(2)
+            do {
+                Start-Sleep -Seconds 1
+                $taskResult = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult
+            } while ($taskResult -in @(267009, 267011) -and (Get-Date) -lt $deadline)
+
+            if ($taskResult -ne 0) {
+                $errorFile = Join-Path $workDir 'erro.txt'
+                $detail = if (Test-Path -LiteralPath $errorFile) { (Get-Content -LiteralPath $errorFile -Raw).Trim() } else { "código $taskResult" }
+                throw "A gravação da foto não foi concluída: $detail"
+            }
+
+            Write-Log "Foto de perfil definida para $($user.Name). Pode ser necessário sair e entrar novamente para ela aparecer." 'INFO'
+        }
+        finally {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Test-TaskbarPinned {
     param(
         [Parameter(Mandatory = $true)][string]$ShortcutName
@@ -1176,6 +1454,9 @@ function Invoke-MachinePhase {
     # Cria ponto de restauração antes de qualquer alteração no sistema
     New-SystemRestorePoint
 
+    New-GestorFolders
+    Set-UserAccountPicture -ImagePath (Join-Path $scriptDir 'foto_perfil.jpg')
+
     Remove-AppxPackagesSafe -PackageNames $appxApps
 
     if ($SkipWinget) {
@@ -1192,10 +1473,15 @@ function Invoke-MachinePhase {
         }
 
         if ($script:WingetReady) {
+            $anyDeskShortcuts = @(Get-AnyDeskDesktopShortcut)
             Update-AllPackagesWithWinget
             Install-WingetPackagesIfMissing -PackageIds $packagesToInstall
+            Remove-NewAnyDeskDesktopShortcut -Existing $anyDeskShortcuts
         }
     }
+
+    # Por último: um desinstalador com janela não deve concorrer com as instalações acima
+    Uninstall-DesktopPrograms -NamePatterns $config.removePrograms
 }
 
 function Invoke-UserPhase {
@@ -1210,6 +1496,7 @@ function Invoke-UserPhase {
     Hide-SpotlightImageIcon
     # Ajusta personalização do Menu Iniciar
     Set-StartMenuPersonalization
+    Set-StartMenuWindows11
     # Desativa "Sugerir maneiras de terminar a configuração do computador"
     Disable-SetupSuggestions
     # Ajusta ícones da área de trabalho (apenas Lixeira visível)
