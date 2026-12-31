@@ -389,6 +389,38 @@ function Set-StartMenuWindows11 {
     }
 }
 
+function Set-TaskbarWindows11 {
+    if ([Environment]::OSVersion.Version.Build -lt 22000) {
+        return
+    }
+
+    Invoke-Safely "Ajustando barra de tarefas do Windows 11" {
+        $dword = [Microsoft.Win32.RegistryValueKind]::DWord
+
+        # Botão 'Visão de tarefas': desativado
+        Set-RegistryValueIfNeeded -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' `
+            -Name 'ShowTaskViewButton' -Value 0 -Type $dword
+        # Pesquisa: 0=Ocultar, 1=Somente ícone, 2=Caixa de pesquisa, 3=Ícone e rótulo
+        Set-RegistryValueIfNeeded -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' `
+            -Name 'SearchboxTaskbarMode' -Value 3 -Type $dword
+
+        Request-ExplorerRestart
+    }
+}
+
+function Disable-WidgetsWindows11 {
+    if ([Environment]::OSVersion.Version.Build -lt 22000) {
+        return
+    }
+
+    Invoke-Safely "Desativando Widgets do Windows 11" {
+        # Usa a política da máquina: o valor por usuário (TaskbarDa) é protegido pelo Windows 11 atual
+        # e a gravação por script é negada.
+        Set-RegistryValueIfNeeded -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh' `
+            -Name 'AllowNewsAndInterests' -Value 0 -Type ([Microsoft.Win32.RegistryValueKind]::DWord)
+    }
+}
+
 function New-SystemRestorePoint {
     param(
         [string]$Description = 'Antes de configurar_windows_generico'
@@ -1455,6 +1487,7 @@ function Invoke-MachinePhase {
     New-SystemRestorePoint
 
     New-GestorFolders
+    Disable-WidgetsWindows11
     Set-UserAccountPicture -ImagePath (Join-Path $scriptDir 'foto_perfil.jpg')
 
     Remove-AppxPackagesSafe -PackageNames $appxApps
@@ -1497,6 +1530,7 @@ function Invoke-UserPhase {
     # Ajusta personalização do Menu Iniciar
     Set-StartMenuPersonalization
     Set-StartMenuWindows11
+    Set-TaskbarWindows11
     # Desativa "Sugerir maneiras de terminar a configuração do computador"
     Disable-SetupSuggestions
     # Ajusta ícones da área de trabalho (apenas Lixeira visível)
